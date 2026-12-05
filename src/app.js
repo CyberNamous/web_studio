@@ -19,7 +19,7 @@ import { TerminalPanel } from './terminal.js';
 import { APP_VERSION } from './version.js';
 import {
   debounce, escapeHtml, sanitizePath, extOf, baseName, dirName,
-  formatBytes, toast, confirmDialog, downloadBlob
+  formatBytes, toast, downloadBlob
 } from './utils.js';
 
 /* ------------------------------------------------------------------ */
@@ -34,7 +34,8 @@ const app = {
   editor: null,
   preview: null,
   terminal: null,
-  isMobile: window.matchMedia(MOBILE_QUERY).matches
+  isMobile: window.matchMedia(MOBILE_QUERY).matches,
+  previewStale: true   // editor content changed since the preview last rendered
 };
 
 export { APP_VERSION };
@@ -96,17 +97,41 @@ function setSaveStatus(state) {
   }
 }
 
+/** Copy the live editor text into the project's file records; returns what changed. */
+function syncEditorIntoProject() {
+  const snapshot = {};
+  if (!app.project || !app.editor) return snapshot;
+  for (const f of app.project.files) {
+    const live = app.editor.getContent(f.path);
+    if (live != null && live !== f.content) {
+      f.content = live;
+      snapshot[f.path] = live;
+    }
+  }
+  return snapshot;
+}
+
 async function persistProject() {
   if (!app.project) return;
+  const snapshot = syncEditorIntoProject();
   setSaveStatus('saving');
   try {
     await saveProject(app.project);
-    setSaveStatus('saved');
+    // Only clear "unsaved" markers for text that did not change while we were saving.
+    if (app.editor?.markSavedIfUnchanged(snapshot)) { renderTabs(); renderFileTree(); }
+    setSaveStatus(app.editor?.hasUnsavedChanges() ? 'dirty' : 'saved');
   } catch (err) {
     console.error(err);
     setSaveStatus('failed');
     toast(`Could not save project: ${err.message}`, 'error');
   }
+}
+
+/** Explicit save (Ctrl+S, toolbar "Save"). */
+async function saveNow() {
+  if (!app.project) return;
+  await persistProject();
+  toast('Saved', 'success', 1200);
 }
 
 const persistDebounced = debounce(persistProject, 900);
@@ -226,9 +251,9 @@ function renderTabs() {
     tab.setAttribute('role', 'tab');
     tab.innerHTML = `${escapeHtml(baseName(path))}${entry.dirty ? '<span class="dirty-dot" title="Unsaved changes"></span>' : ''}
       <span class="tab-close" role="button" title="Close tab"><i data-lucide="x"></i></span>`;
-    tab.addEventListener('click', (e) => {
+    tab.addEventListener('click', async (e) => {
       if (e.target.closest('.tab-close')) {
-        if (entry.dirty && !confirmDialog(`"${path}" has unsaved changes. Close anyway?`)) return;
+        if (entry.dirty && !(await modalConfirm('Close tab', `"${path}" has unsaved changes. Close anyway?`, { okLabel: 'Close', danger: true }))) return;
         app.editor.closeFile(path);
         renderTabs();
         renderFileTree();
@@ -272,6 +297,7 @@ function runPreview() {
   }
   clearConsole();
   appendConsoleLine('info', 'Preview reloaded');
+  app.previewStale = false;
   app.preview.render(params);
 }
 
@@ -305,22 +331,20 @@ async function exportProjectZip() {
   try {
     const { default: JSZip } = await import('jszip');
     const zip = new JSZip();
-    const root = zip.folder(app.project.name.replace(/[^\w\- ]+/g, '_') || 'project');
+    const safeName = (app.project.name || 'project').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_').trim() || 'project';
+    const root = zip.folder(safeName);
     for (const file of app.project.files) {
       const content = app.editor?.getContent(file.path) ?? file.content;
       root.file(file.path, content);
     }
     const blob = await zip.generateAsync({ type: 'blob' });
-    downloadBlob(blob, `${app.project.name || 'project'}.zip`);
+    downloadBlob(blob, `${safeName}.zip`);
     toast('Project exported as ZIP', 'success');
   } catch (err) {
     console.error(err);
     toast(`Export failed: ${err.message}`, 'error');
   }
 }
-
-/** Files that must never be overwritten by an import (app source). */
-const PROTECTED_NAMES = ['app.js', 'editor.js', 'preview.js', 'terminal.js', 'storage.js', 'utils.js', 'index.html', 'style.css', 'theme.css'];
 
 async function importProjectZip(file) {
   if (!file) return;
@@ -336,6 +360,9 @@ async function importProjectZip(file) {
       toast('This ZIP archive contains no files.', 'error');
       return;
     }
+    // A ZIP made by "Export" (or most zip tools) wraps everything in one folder: unwrap it.
+    const tops = new Set(entries.map((e) => e.name.split('/')[0]));
+    const wrapper = entries.every((e) => e.name.includes('/')) && tops.size === 1 ? `${[...tops][0]}/` : '';
     for (const entry of entries) {
       // Reject archive-traversal and unsafe paths in the RAW entry name first
       // (defense in depth — some zip readers normalize "a/../b" silently).
@@ -343,16 +370,9 @@ async function importProjectZip(file) {
         skipped.push(`${entry.name} (unsafe path rejected)`);
         continue;
       }
-      const safePath = sanitizePath(entry.name);
+      const safePath = sanitizePath(wrapper ? entry.name.slice(wrapper.length) : entry.name);
       if (!safePath) {
         skipped.push(entry.name);
-        continue;
-      }
-      // Never let imported content overwrite application source files:
-      // block any entry whose file name matches a Web Studio source file.
-      const base = baseName(safePath);
-      if (PROTECTED_NAMES.includes(base)) {
-        skipped.push(`${entry.name} (protected application file name)`);
         continue;
       }
       const content = await entry.async('string');
@@ -398,6 +418,10 @@ async function importProjectZip(file) {
 /* ------------------------------------------------------------------ */
 
 async function openProject(project) {
+  if (app.project && app.project !== project) {
+    await persistProject();   // flush edits into the project we are leaving
+    app.editor?.reset();      // never carry its open tabs / text into the next project
+  }
   app.project = project;
   app.settings.lastOpenedProject = project.id;
   saveSettings(app.settings);
@@ -413,7 +437,7 @@ async function openProject(project) {
 
 async function promptNewProject(useStarter = true) {
   if (app.editor?.hasUnsavedChanges() &&
-      !confirmDialog('You have unsaved changes that will be saved to the current project first. Continue?')) {
+      !(await modalConfirm('Unsaved changes', 'You have unsaved changes that will be saved to the current project first. Continue?', { okLabel: 'Continue' }))) {
     return;
   }
   const name = await modalPrompt('New project', 'Project name:', useStarter ? 'My First Project' : 'New Project');
@@ -440,12 +464,14 @@ async function renameCurrentProject() {
 /* File operations                                                     */
 /* ------------------------------------------------------------------ */
 
-async function createFile(baseDir = '') {
+async function createFile(baseDir = '', { folder = false } = {}) {
   if (!app.project) {
     toast('Create or open a project first.', 'info');
     return;
   }
-  const path = await modalPrompt('New file', 'File path (folders allowed, e.g. pages/about.html):', baseDir ? `${baseDir}/` : '');
+  const path = folder
+    ? await modalPrompt('New folder', 'Folder and first file (e.g. assets/style.css):', 'folder/', { select: [0, 6] })
+    : await modalPrompt('New file', 'File path (folders allowed, e.g. pages/about.html):', baseDir ? `${baseDir}/` : '');
   if (path === null || !path.trim()) return;
   const safe = sanitizePath(path.trim());
   if (!safe) {
@@ -466,7 +492,10 @@ async function createFile(baseDir = '') {
 
 async function renamePath(oldPath) {
   const isFile = app.project.files.some((f) => f.path === oldPath);
-  const newName = await modalPrompt(`Rename ${isFile ? 'file' : 'folder'}`, 'New name:', oldPath);
+  const slash = oldPath.lastIndexOf('/') + 1;
+  const dot = oldPath.lastIndexOf('.');
+  const newName = await modalPrompt(`Rename ${isFile ? 'file' : 'folder'}`, 'New name:', oldPath,
+    { select: [slash, isFile && dot > slash ? dot : oldPath.length] }); // pre-select the name, not the extension
   if (newName === null || !newName.trim()) return;
   const target = sanitizePath(newName.trim());
   if (!target) {
@@ -500,7 +529,8 @@ async function deletePath(path) {
   let affected = [];
   if (isFile) affected = [path];
   else affected = app.project.files.filter((f) => f.path.startsWith(`${path}/`)).map((f) => f.path);
-  if (!confirmDialog(`Delete ${isFile ? `"${path}"` : `folder "${path}" (${affected.length} files)`}? This cannot be undone.`)) return;
+  const what = isFile ? `"${path}"` : `folder "${path}" (${affected.length} files)`;
+  if (!(await modalConfirm('Delete', `Delete ${what}? This cannot be undone.`, { okLabel: 'Delete', danger: true }))) return;
   for (const p of affected) app.editor.closeFile(p);
   app.project.files = app.project.files.filter((f) => !affected.includes(f.path));
   renderFileTree();
@@ -517,22 +547,33 @@ async function deletePath(path) {
 /* Modal prompt                                                        */
 /* ------------------------------------------------------------------ */
 
-function modalPrompt(title, message, initial = '') {
+function openModal(title, message) {
+  $('#modal-title').textContent = title;
+  $('#modal-message').textContent = message;
+  $('#modal-overlay').classList.add('open');
+}
+
+function modalPrompt(title, message, initial = '', { select = null } = {}) {
   return new Promise((resolve) => {
     const overlay = $('#modal-overlay');
-    $('#modal-title').textContent = title;
-    $('#modal-message').textContent = message;
     const input = $('#modal-input');
     input.style.display = '';
     input.value = initial;
-    overlay.classList.add('open');
-    setTimeout(() => input.focus(), 30);
+    openModal(title, message);
+    setTimeout(() => {
+      input.focus();
+      try {
+        if (select) input.setSelectionRange(select[0], select[1]);
+        else input.setSelectionRange(input.value.length, input.value.length);
+      } catch { /* unsupported input type */ }
+    }, 30);
 
     const done = (value) => {
       overlay.classList.remove('open');
       $('#modal-ok').onclick = null;
       $('#modal-cancel').onclick = null;
       overlay.onclick = null;
+      input.onkeydown = null;
       resolve(value);
     };
     $('#modal-ok').onclick = () => done(input.value);
@@ -543,6 +584,107 @@ function modalPrompt(title, message, initial = '') {
       if (e.key === 'Escape') done(null);
     };
   });
+}
+
+/** In-app confirmation (replaces window.confirm, which is blocking and unreliable on mobile browsers). */
+function modalConfirm(title, message, { okLabel = 'OK', danger = false } = {}) {
+  return new Promise((resolve) => {
+    const overlay = $('#modal-overlay');
+    const ok = $('#modal-ok');
+    const cancel = $('#modal-cancel');
+    const input = $('#modal-input');
+    const prevLabel = ok.textContent;
+    input.style.display = 'none';
+    ok.textContent = okLabel;
+    ok.classList.toggle('danger', danger);
+    openModal(title, message);
+    setTimeout(() => (danger ? cancel : ok).focus(), 30);
+
+    const done = (value) => {
+      overlay.classList.remove('open');
+      ok.textContent = prevLabel;
+      ok.classList.remove('danger');
+      ok.onclick = null;
+      cancel.onclick = null;
+      overlay.onclick = null;
+      overlay.onkeydown = null;
+      resolve(value);
+    };
+    ok.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    overlay.onclick = (e) => { if (e.target === overlay) done(false); };
+    overlay.onkeydown = (e) => { if (e.key === 'Escape') done(false); };
+  });
+}
+
+/** "Open project": list stored projects in the shared modal; tap to open, trash to delete. */
+async function openProjectPicker() {
+  if (app.project) await persistProject();
+  const overlay = $('#modal-overlay');
+  const list = $('#modal-list');
+  const ok = $('#modal-ok');
+  const cancel = $('#modal-cancel');
+  $('#modal-input').style.display = 'none';
+  ok.style.display = 'none';
+  cancel.textContent = 'Close';
+  list.style.display = '';
+  openModal('Projects', 'Tap a project to open it.');
+
+  const close = () => {
+    overlay.classList.remove('open');
+    list.style.display = 'none';
+    list.innerHTML = '';
+    ok.style.display = '';
+    cancel.textContent = 'Cancel';
+    cancel.onclick = null;
+    overlay.onclick = null;
+    overlay.onkeydown = null;
+  };
+  cancel.onclick = close;
+  overlay.onclick = (e) => { if (e.target === overlay) close(); };
+  overlay.onkeydown = (e) => { if (e.key === 'Escape') close(); };
+
+  let projects = [];
+  try { projects = await listProjects(); } catch (err) { close(); toast(`Could not list projects: ${err.message}`, 'error'); return; }
+  if (!projects.length) {
+    list.innerHTML = '<p class="modal-empty">No saved projects yet.</p>';
+    return;
+  }
+  list.innerHTML = '';
+  for (const p of projects) {
+    const current = p.id === app.project?.id;
+    const row = document.createElement('div');
+    row.className = `modal-list-row${current ? ' current' : ''}`;
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'modal-list-open';
+    open.innerHTML = `<strong>${escapeHtml(p.name || 'Untitled')}</strong>` +
+      `<small>${(p.files || []).length} files · ${escapeHtml(new Date(p.updatedAt || 0).toLocaleDateString())}${current ? ' · open now' : ''}</small>`;
+    open.onclick = async () => {
+      close();
+      if (!current) await openProject((await loadProject(p.id)) || p);
+    };
+    row.appendChild(open);
+    if (!current) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'icon-btn modal-list-delete';
+      del.title = `Delete ${p.name}`;
+      del.setAttribute('aria-label', `Delete project ${p.name}`);
+      del.innerHTML = '<i data-lucide="trash-2"></i>';
+      del.onclick = async () => {
+        close();
+        if (await modalConfirm('Delete project', `Delete "${p.name}" and all its files? This cannot be undone.`, { okLabel: 'Delete', danger: true })) {
+          await deleteProject(p.id);
+          toast('Project deleted', 'success');
+        }
+        openProjectPicker();
+      };
+      row.appendChild(del);
+    }
+    list.appendChild(row);
+  }
+  refreshIcons();
 }
 
 /* ------------------------------------------------------------------ */
@@ -558,6 +700,7 @@ function syncSettingsUI() {
   $('#setting-tab-size').value = s.tabSize;
   $('#setting-word-wrap').checked = s.wordWrap;
   $('#setting-indent').value = s.indentUnit;
+  $('#setting-format-on-paste').checked = !!s.formatOnPaste;
   $('#setting-font-family').value = s.fontFamily;
   $('#setting-autosave').checked = s.autoSave;
   $('#setting-auto-run').checked = s.autoRun;
@@ -595,6 +738,7 @@ function setupSettings() {
     app.settings.indentUnit = el.value;
     app.editor.applySettings(app.settings);
   });
+  onSettingChange('#setting-format-on-paste', (el) => { app.settings.formatOnPaste = el.checked; });
   onSettingChange('#setting-font-family', (el) => {
     app.settings.fontFamily = el.value;
     app.editor.applySettings(app.settings);
@@ -611,7 +755,7 @@ function setupSettings() {
   $('#btn-settings-export').addEventListener('click', exportProjectZip);
   $('#btn-settings-import').addEventListener('click', () => $('#zip-import-input').click());
   $('#btn-clear-data').addEventListener('click', async () => {
-    if (!confirmDialog('Delete ALL locally stored projects and files? This cannot be undone.')) return;
+    if (!(await modalConfirm('Clear all data', 'Delete ALL locally stored projects and files? This cannot be undone.', { okLabel: 'Delete all', danger: true }))) return;
     try {
       for (const p of await listProjects()) await deleteProject(p.id);
       app.project = null;
@@ -677,7 +821,7 @@ function setupSplits() {
 
   if (previewOnlyMode) {
     splits = Split(['#editor-panel', '#preview-panel'], {
-      sizes: [0, 100], gutterSize: 5, minSize: [0, 200],
+      sizes: [0, 100], gutterSize: isTouchDevice() ? 14 : 5, minSize: [0, 200],
       onDrag: () => app.editor && window.dispatchEvent(new Event('resize'))
     });
     gutter2.style.display = 'none';
@@ -688,7 +832,7 @@ function setupSplits() {
   splits = Split(['#explorer-panel', '#editor-panel', '#preview-panel'], {
     sizes: [18, 47, 35],
     minSize: [150, 250, 250],
-    gutterSize: 5,
+    gutterSize: isTouchDevice() ? 14 : 5,
     onDrag: () => app.terminal?.fit()
   });
   editor.style.flex = '1 1 0';
@@ -714,17 +858,24 @@ function switchMobileTab(name) {
     preview: '#preview-panel',
     terminal: '#terminal-panel'
   };
+  // Hidden panels lose their scroll offset: remember it before leaving the editor.
+  if (mobileTab === 'editor' && name !== 'editor') app.editor?.saveViewState();
+
   for (const [key, sel] of Object.entries(map)) {
     $(sel).classList.toggle('mobile-active', key === name);
   }
   $('#mobile-tabbar').querySelectorAll('button').forEach((b) => {
     b.classList.toggle('active', b.dataset.mobileTab === name);
+    b.setAttribute('aria-current', b.dataset.mobileTab === name ? 'page' : 'false');
   });
   $('#terminal-panel').classList.toggle('visible', name === 'terminal' || app.settings.terminalVisible);
   $('#app').classList.toggle('term-active', name === 'terminal');
-  if (name === 'terminal') { requestAnimationFrame(() => app.terminal?.fit()); }
-  if (name === 'editor') { window.dispatchEvent(new Event('resize')); }
-  if (name === 'preview' && app.project) runPreview();
+  setToolbarMode(name === 'terminal' ? 'terminal' : 'editor');
+
+  if (name === 'terminal') requestAnimationFrame(() => app.terminal?.fit());
+  if (name === 'editor') requestAnimationFrame(() => app.editor?.restoreViewState());
+  // Re-render the preview from the live (unsaved) editor content only if something changed.
+  if (name === 'preview' && app.project && app.previewStale) runPreview();
   mobileTab = name;
 }
 let mobileTab = 'editor';
@@ -757,9 +908,10 @@ async function init() {
   /* Editor */
   app.editor = new Editor($('#editor-host'), {
     settings: app.settings,
+    notify: toast,
     onDocChange: () => {
-      renderTabs();
-      renderFileTree();
+      // Tabs/tree are re-rendered by onDirtyChange (only when the dirty flag flips).
+      app.previewStale = true;
       setSaveStatus('dirty');
       touchProject();
       if (app.settings.autoRun) runPreviewDebounced();
@@ -793,7 +945,10 @@ async function init() {
   await refreshStorageInfo();
 
   /* Header controls */
-  $('#btn-run').addEventListener('click', runPreview);
+  $('#btn-run').addEventListener('click', () => {
+    runPreview();
+    if (app.isMobile) switchMobileTab('preview');
+  });
   $('#btn-preview-refresh').addEventListener('click', () => {
     clearConsole();
     app.preview.refresh();
@@ -828,8 +983,9 @@ async function init() {
     e.target.value = '';
   });
 
+  $('#btn-open-project').addEventListener('click', openProjectPicker);
   $('#btn-new-file').addEventListener('click', () => createFile());
-  $('#btn-new-folder').addEventListener('click', () => createFile());
+  $('#btn-new-folder').addEventListener('click', () => createFile('', { folder: true }));
   $('#file-tree').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-action]');
     if (!btn) return;
@@ -847,7 +1003,7 @@ async function init() {
     if (app.isMobile) { switchMobileTab('terminal'); return; }
     $('#terminal-panel').classList.add('mobile-active');
     app.terminal.fit();
-    app.terminal.focus();
+    if (!window.matchMedia('(pointer: coarse)').matches) app.terminal.focus();
   });
   $('#btn-terminal-close').addEventListener('click', () => {
     $('#terminal-panel').classList.remove('visible', 'mobile-active');
@@ -873,6 +1029,10 @@ async function init() {
   $('#btn-settings').addEventListener('click', openSettings);
   $('#btn-settings-close').addEventListener('click', closeSettings);
   overlay.addEventListener('click', closeSettings);
+  $('#btn-format-now').addEventListener('click', () => {
+    closeSettings();
+    app.editor.runFormat();
+  });
 
   /* Mobile tab bar */
   $('#mobile-tabbar').addEventListener('click', (e) => {
@@ -891,7 +1051,7 @@ async function init() {
     if (!mod) return;
     if (e.key === 's') {
       e.preventDefault();
-      if (app.project) { persistProject(); app.editor?.markSaved(activeFilePath() || ''); renderTabs(); renderFileTree(); }
+      saveNow();
     } else if (e.key === 'Enter') {
       e.preventDefault();
       runPreview();
@@ -944,34 +1104,199 @@ async function init() {
 }
 
 /* Mobile-only helpers: keyboard-aware height + code symbol bar */
-function setupMobileExtras() {
-  const vv = window.visualViewport;
-  const setVh = () => {
-    document.documentElement.style.setProperty('--vvh', (vv ? vv.height : window.innerHeight) + 'px');
-    if (vv) window.scrollTo(0, 0);
-  };
-  setVh();
-  vv?.addEventListener('resize', () => { setVh(); app.terminal?.fit(); });
+/* ------------------------------------------------------------------ */
+/* Touch support: viewport / on-screen keyboard + the one coding toolbar */
+/* ------------------------------------------------------------------ */
 
-  const keys = [['Tab', '\t'], ['<', '<'], ['>', '>'], ['/', '/'], ['{', '{'], ['}', '}'], ['(', '('], [')', ')'],
-    ['[', '['], [']', ']'], ['"', '"'], ["'", "'"], ['=', '='], [';', ';'], [':', ':'], ['#', '#'], ['↶', 'undo'], ['↷', 'redo']];
-  const bar = $('#mobile-keys');
-  bar.innerHTML = keys.map(([l, v]) => `<button type="button" data-k="${escapeHtml(v)}">${escapeHtml(l)}</button>`).join('');
-  bar.addEventListener('pointerdown', (e) => e.preventDefault()); // keep editor focus/keyboard
-  bar.addEventListener('click', async (e) => {
-    const b = e.target.closest('button[data-k]');
-    const view = app.editor?.view;
-    if (!b || !view) return;
-    const k = b.dataset.k;
-    if (k === 'undo' || k === 'redo') {
-      const { undo, redo } = await import('@codemirror/commands');
-      (k === 'undo' ? undo : redo)(view);
-    } else {
-      const { from, to } = view.state.selection.main;
-      view.dispatch({ changes: { from, to, insert: k }, selection: { anchor: from + k.length }, scrollIntoView: true, userEvent: 'input' });
+const isTouchDevice = () => window.matchMedia('(pointer: coarse)').matches;
+const isEditableEl = (el) => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+
+/**
+ * Keeps the layout inside the *visible* viewport. When an on-screen keyboard opens we
+ *  - size/position #app to the visual viewport (iOS overlays the keyboard instead of resizing),
+ *  - flag <html class="kb-open"> so non-essential chrome can step aside,
+ *  - scroll the caret back into view and re-fit the terminal.
+ */
+function setupViewport() {
+  const root = document.documentElement;
+  const vv = window.visualViewport;
+  let baseline = Math.max(window.innerHeight, vv?.height || 0);
+  let lastWidth = window.innerWidth;
+  let kbOpen = false;
+  let timer = null;
+
+  const update = () => {
+    const height = vv ? vv.height : window.innerHeight;
+    if (window.innerWidth !== lastWidth) { lastWidth = window.innerWidth; baseline = height; } // rotated / resized
+    baseline = Math.max(baseline, height);
+    root.style.setProperty('--vvh', `${height}px`);
+    root.style.setProperty('--vv-top', `${vv ? vv.offsetTop : 0}px`);
+
+    const open = isTouchDevice() && baseline - height > 120 && isEditableEl(document.activeElement);
+    if (open !== kbOpen) {
+      kbOpen = open;
+      root.classList.toggle('kb-open', open);
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        app.terminal?.fit();
+        if (open) app.editor?.revealCursor();
+      }, 80);
+    } else if (open) {
+      clearTimeout(timer);
+      timer = setTimeout(() => app.editor?.revealCursor(), 80);
     }
-    view.focus();
+  };
+
+  update();
+  vv?.addEventListener('resize', update);
+  vv?.addEventListener('scroll', update);
+  window.addEventListener('orientationchange', () => { baseline = 0; setTimeout(update, 250); });
+  document.addEventListener('focusin', () => setTimeout(update, 60));
+  document.addEventListener('focusout', () => setTimeout(update, 60));
+}
+
+const TOOLBAR_SYMBOLS = ['<', '>', '/', '{', '}', '(', ')', '[', ']', '"', "'", '`', '=', ';', ':', ',', '.', '#', '!', '$', '-', '_', '&', '|', '?'];
+const REPEATABLE = new Set(['left', 'right', 'up', 'down', 'tup', 'tdown']);
+
+/** Rebuild the single #mobile-keys bar for the editor or the terminal (never two toolbars). */
+function setToolbarMode(mode) {
+  const bar = $('#mobile-keys');
+  if (!bar) return;
+  const host = $(mode === 'terminal' ? '#terminal-panel' : '#editor-panel');
+  if (bar.parentElement !== host) host.appendChild(bar);
+  if (bar.dataset.mode === mode && bar.childElementCount) return;
+  bar.dataset.mode = mode;
+
+  const btn = (label, act, title, { cls = '', arg = '' } = {}) =>
+    `<button type="button" data-act="${act}"${arg ? ` data-arg="${escapeHtml(arg)}"` : ''}${REPEATABLE.has(act) ? ' data-rep="1"' : ''}` +
+    `${cls ? ` class="${cls}"` : ''} title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${escapeHtml(label)}</button>`;
+  const sep = '<span class="mk-sep" aria-hidden="true"></span>';
+  const sym = (s) => btn(s, 'type', `Insert ${s}`, { arg: s });
+
+  if (mode === 'terminal') {
+    bar.innerHTML = [
+      btn('↑', 'tup', 'Previous command'), btn('↓', 'tdown', 'Next command'),
+      btn('Tab', 'ttab', 'Complete'), btn('^C', 'tctrlc', 'Cancel line (Ctrl+C)'), sep,
+      btn('files', 'tcmd', 'Run: files', { arg: 'files', cls: 'mk-accent' }),
+      btn('run', 'tcmd', 'Run: run', { arg: 'run', cls: 'mk-accent' }),
+      btn('clear', 'tcmd', 'Run: clear', { arg: 'clear', cls: 'mk-accent' }),
+      btn('help', 'tcmd', 'Run: help', { arg: 'help', cls: 'mk-accent' }), sep,
+      ...['/', '.', '-', '_'].map((s) => btn(s, 'tkey', `Type ${s}`, { arg: s })), sep,
+      btn('⌄', 'hidekb', 'Hide keyboard')
+    ].join('');
+    return;
+  }
+  const sel = app.editor?.selectMode;
+  bar.innerHTML = [
+    btn('⇥', 'indent', 'Indent (Tab)'), btn('⇤', 'outdent', 'Outdent (Shift+Tab)'),
+    btn('Fmt', 'format', 'Format document', { cls: 'mk-accent' }), sep,
+    btn('←', 'left', 'Cursor left'), btn('→', 'right', 'Cursor right'),
+    btn('↑', 'up', 'Cursor up'), btn('↓', 'down', 'Cursor down'),
+    btn('|←', 'home', 'Start of line'), btn('→|', 'end', 'End of line'),
+    `<button type="button" data-act="select" class="mk-toggle${sel ? ' active' : ''}" aria-pressed="${!!sel}" ` +
+      'title="Select mode: movement keys extend the selection" aria-label="Select mode">Sel</button>', sep,
+    btn('Cut', 'cut', 'Cut selection (or line)'), btn('Copy', 'copy', 'Copy selection (or line)'),
+    btn('Paste', 'paste', 'Paste'), btn('All', 'selectall', 'Select all'), sep,
+    ...TOOLBAR_SYMBOLS.map(sym), sep,
+    btn('//', 'comment', 'Toggle comment'), btn('Find', 'find', 'Find'), btn('Save', 'save', 'Save now'),
+    btn('↶', 'undo', 'Undo'), btn('↷', 'redo', 'Redo'), btn('⌄', 'hidekb', 'Hide keyboard')
+  ].join('');
+}
+
+/** Runs one toolbar action. Returns nothing; every path keeps the keyboard open unless asked. */
+function runToolbarAction(b) {
+  const act = b.dataset.act;
+  const arg = b.dataset.arg;
+  const term = app.terminal;
+  const ed = app.editor;
+
+  switch (act) {
+    // terminal
+    case 'tup': term?.send('\x1b[A'); return;
+    case 'tdown': term?.send('\x1b[B'); return;
+    case 'ttab': term?.send('\t'); return;
+    case 'tctrlc': term?.send('\u0003'); return;
+    case 'tcmd': term?.send(`${arg}\r`); return;
+    case 'tkey': term?.send(arg); return;
+    case 'hidekb': document.activeElement?.blur(); return;
+    default: break;
+  }
+  if (!ed) return;
+  switch (act) {
+    case 'type': ed.typeText(arg); break;
+    case 'indent': ed.indent(); break;
+    case 'outdent': ed.outdent(); break;
+    case 'format': ed.runFormat(); return;
+    case 'left': case 'right': case 'up': case 'down': case 'home': case 'end': ed.move(act); break;
+    case 'select': {
+      const on = ed.toggleSelectMode();
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+      break;
+    }
+    case 'cut': ed.copySelection(true); break;
+    case 'copy': ed.copySelection(false); break;
+    case 'paste': ed.pasteFromClipboard(); break;
+    case 'selectall': ed.selectAll(); break;
+    case 'comment': ed.toggleComment(); break;
+    case 'find': ed.find(); return;
+    case 'save': saveNow(); return;
+    case 'undo': ed.undo(); break;
+    case 'redo': ed.redo(); break;
+    default: return;
+  }
+  ed.focus();
+}
+
+function setupToolbar() {
+  const bar = $('#mobile-keys');
+  setToolbarMode('editor');
+
+  // Press-and-hold repeats cursor movement. A plain tap is handled by "click" so that
+  // swiping the bar sideways to reach more keys never triggers an action.
+  let holdTimer = null;
+  let repeatTimer = null;
+  let repeated = false;
+  const stopRepeat = () => { clearTimeout(holdTimer); clearInterval(repeatTimer); holdTimer = repeatTimer = null; };
+
+  bar.addEventListener('pointerdown', (e) => {
+    e.preventDefault(); // keep focus (and the keyboard) in the editor / terminal
+    repeated = false;
+    const b = e.target.closest('button[data-rep]');
+    if (!b) return;
+    stopRepeat();
+    holdTimer = setTimeout(() => {
+      repeated = true;
+      runToolbarAction(b);
+      repeatTimer = setInterval(() => runToolbarAction(b), 70);
+    }, 380);
   });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => bar.addEventListener(t, stopRepeat));
+  bar.addEventListener('contextmenu', (e) => e.preventDefault()); // no long-press menu on keys
+  bar.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (repeated) { repeated = false; return; } // the hold already acted
+    runToolbarAction(b);
+  });
+
+  // One bar, two modes: follow focus on tablets / split layouts; phones also switch it per tab.
+  $('#terminal-panel').addEventListener('focusin', () => setToolbarMode('terminal'));
+  $('#editor-panel').addEventListener('focusin', () => setToolbarMode('editor'));
+}
+
+function setupLifecycleSave() {
+  const flush = () => {
+    if (app.project && app.settings.autoSave && app.editor?.hasUnsavedChanges()) persistProject();
+  };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flush(); });
+  window.addEventListener('pagehide', flush);
+}
+
+function setupMobileExtras() {
+  setupViewport();
+  setupToolbar();
+  setupLifecycleSave();
 }
 
 // Render icons that were added after initial load (tree rows, tabs).

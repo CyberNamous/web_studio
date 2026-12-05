@@ -109,10 +109,19 @@ export function confirmDialog(message) {
 export function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
+  if (!('download' in a)) {
+    // Very old mobile browsers: open the blob so the user can use the browser's Save/Share.
+    window.open(url, '_blank');
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return;
+  }
   a.href = url;
   a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  // Large ZIPs on slow phones can take a while to be picked up: keep the URL alive longer.
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }

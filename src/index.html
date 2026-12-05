@@ -67,6 +67,7 @@
         <div class="panel-header">
           <span class="panel-title"><i data-lucide="folder-open"></i> Explorer</span>
           <span class="spacer"></span>
+          <button id="btn-open-project" class="icon-btn" title="Open project" aria-label="Open project"><i data-lucide="archive"></i></button>
           <button id="btn-new-file" class="icon-btn" title="New file"><i data-lucide="file-plus"></i></button>
           <button id="btn-new-folder" class="icon-btn" title="New folder"><i data-lucide="folder-plus"></i></button>
         </div>
@@ -222,6 +223,18 @@
             <option value="tabs">Tabs</option>
           </select>
         </div>
+        <div class="setting-row">
+          <label>Format on paste
+            <span class="hint">Auto-format pasted multi-line HTML, CSS, JS or JSON</span>
+          </label>
+          <input type="checkbox" id="setting-format-on-paste" />
+        </div>
+        <div class="setting-row">
+          <label>Format document
+            <span class="hint">Shift+Alt+F, or Fmt on the mobile toolbar</span>
+          </label>
+          <button id="btn-format-now" class="ghost" type="button">Format now</button>
+        </div>
       </div>
 
       <div class="settings-section">
@@ -268,7 +281,8 @@
     <div class="modal" role="dialog" aria-modal="true">
       <h3 id="modal-title">Title</h3>
       <p id="modal-message"></p>
-      <input type="text" id="modal-input" style="display:none" />
+      <div id="modal-list" class="modal-list" style="display:none"></div>
+      <input type="text" id="modal-input" style="display:none" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" enterkeyhint="done" />
       <div class="modal-actions">
         <button id="modal-cancel">Cancel</button>
         <button id="modal-ok" class="primary">OK</button>

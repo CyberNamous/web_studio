@@ -24,6 +24,7 @@ export const DEFAULT_SETTINGS = {
   tabSize: 2,
   wordWrap: true,
   indentUnit: 'spaces',      // 'spaces' | 'tabs'
+  formatOnPaste: false,      // auto-format pasted multi-line code (off by default)
   autoSave: true,
   autoRun: true,
   terminalVisible: false,

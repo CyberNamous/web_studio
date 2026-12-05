@@ -38,9 +38,10 @@ export class TerminalPanel {
     this.container = container;
     this.term = new Terminal({
       fontFamily: "ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace",
-      fontSize: 12.5,
+      fontSize: window.matchMedia?.('(pointer: coarse)').matches ? 14 : 12.5,
       cursorBlink: true,
       convertEol: true,
+      scrollback: 2000,
       theme: {
         background: '#11151c',
         foreground: '#d7dae0',
@@ -55,6 +56,13 @@ export class TerminalPanel {
 
     this.term.onData((data) => this._handleInput(data));
     this._buffer = '';
+    this._history = [];
+    this._historyIndex = 0;     // == history.length when not browsing
+    this._draft = '';
+    // A tap anywhere on the terminal brings up the soft keyboard (iOS needs focus() inside a tap).
+    container.addEventListener('click', () => {
+      if (!window.getSelection?.().toString()) this.term.focus();
+    });
     this.greet();
   }
 
@@ -69,16 +77,55 @@ export class TerminalPanel {
     this.term.write(`\x1b[38;5;75mweb-studio\x1b[0m:\x1b[38;5;114m${proj}\x1b[0m$ `);
   }
 
+  /** Public: feed keystrokes in programmatically (used by the mobile toolbar). */
+  send(data) {
+    this._handleInput(data);
+  }
+
+  /** Redraw the prompt + current input line (after history / completion changes). */
+  _redrawLine() {
+    this.term.write('\x1b[2K\r');
+    this.prompt();
+    this.term.write(this._buffer);
+  }
+
   _handleInput(data) {
+    // Escape sequences: arrow keys / Tab (hardware keyboards and the toolbar).
+    if (data === '\x1b[A' || data === '\x1b[B') {
+      if (!this._history.length) return;
+      if (this._historyIndex === this._history.length) this._draft = this._buffer;
+      this._historyIndex = Math.min(this._history.length, Math.max(0, this._historyIndex + (data === '\x1b[A' ? -1 : 1)));
+      this._buffer = this._historyIndex === this._history.length ? this._draft : this._history[this._historyIndex];
+      this._redrawLine();
+      return;
+    }
+    if (data === '\t') { this._complete(); return; }
+    if (data.startsWith('\x1b')) return; // ignore other escape sequences
+
+    // Mobile keyboards and paste can deliver several characters at once ("run\r", pasted text):
+    // handle them one by one.
+    const chars = Array.from(data);
+    if (chars.length > 1) {
+      for (const ch of chars) this._handleInput(ch === '\n' ? '\r' : ch);
+      return;
+    }
+    if (data === '\n') data = '\r';
+
     if (data === '\r') {
       const line = this._buffer.trim();
       this._buffer = '';
       this.term.writeln('');
-      if (line) this.execute(line);
+      if (line) {
+        if (this._history[this._history.length - 1] !== line) this._history.push(line);
+        this._history = this._history.slice(-100);
+        this.execute(line);
+      }
+      this._historyIndex = this._history.length;
+      this._draft = '';
       this.prompt();
       return;
     }
-    if (data === '\u007f') { // backspace
+    if (data === '\u007f' || data === '\b') { // backspace
       if (this._buffer.length > 0) {
         this._buffer = this._buffer.slice(0, -1);
         this.term.write('\b \b');
@@ -87,6 +134,7 @@ export class TerminalPanel {
     }
     if (data === '\u0003') { // Ctrl+C
       this._buffer = '';
+      this._historyIndex = this._history.length;
       this.term.writeln('^C');
       this.prompt();
       return;
@@ -95,6 +143,37 @@ export class TerminalPanel {
       this._buffer += data;
       this.term.write(data);
     }
+  }
+
+  /** Tab completion: command names, and file paths for `open` / `files`. */
+  async _complete() {
+    const commands = ['help', 'clear', 'version', 'about', 'projects', 'files', 'open', 'run', 'preview', 'theme', 'reset'];
+    const m = /^(\S+)\s+(.*)$/.exec(this._buffer);
+    let prefix; let options; let head;
+    if (!m) {
+      prefix = this._buffer; head = '';
+      options = commands.filter((c) => c.startsWith(prefix));
+    } else {
+      const cmd = m[1].toLowerCase();
+      if (cmd !== 'open' && cmd !== 'files') return;
+      prefix = m[2]; head = `${m[1]} `;
+      try {
+        const files = (await this.bridge.listFiles?.()) || [];
+        options = files.map((f) => f.path).filter((p) => p.startsWith(prefix));
+      } catch { return; }
+    }
+    if (!options.length) return;
+    // Longest common prefix of all matches.
+    let common = options[0];
+    for (const o of options) while (!o.startsWith(common)) common = common.slice(0, -1);
+    if (options.length > 1 && common.length === prefix.length) {
+      this.term.writeln('');
+      this.term.writeln(options.join('  '));
+      this._redrawLine();
+      return;
+    }
+    this._buffer = head + common + (options.length === 1 && !m ? ' ' : '');
+    this._redrawLine();
   }
 
   execute(line) {
